@@ -8226,7 +8226,7 @@ async function load(t){
   st.rows=data;st.loaded=true;st.context=ctx;
   const sel=el('wmv2-'+t+'-select');sel.replaceChildren(new Option('Bitte bewusst auswählen',''));
   const search=el('wmv2-'+t+'-search').value.trim().toLocaleLowerCase('de-DE');
-  const visible=data.filter(v=>(v.status==='open'||v.status==='partial')&&(!search||[v.customer_name,v.voucher_number,v.customer_email].some(x=>String(x||'').toLocaleLowerCase('de-DE').includes(search))));
+  const visible=data.filter(v=>(v.status==='open'||v.status==='partial')&&v.settlement_mode!=='discount'&&(!search||[v.customer_name,v.voucher_number,v.customer_email].some(x=>String(x||'').toLocaleLowerCase('de-DE').includes(search))));
   for(const v of visible){
    let value;try{value=currency(cents(v.balance));}catch{continue;}
    const o=new Option(`${v.customer_name} | ${v.voucher_number} | Restguthaben ${value} | bis ${v.valid_until}`,v.id);sel.add(o);
@@ -8235,12 +8235,13 @@ async function load(t){
    if(v&&!visible.includes(v))sel.add(new Option(`${v.customer_name} | ${v.voucher_number} (übernommener Entwurf)`,v.id));
    sel.value=v?st.plan.voucher_id:'';
   }
-  msg(t,`${visible.length} Treffer. Angezeigt wird das Restguthaben aus der Datenbank. Pro Gutschein wird nur ein Termin geplant; der Kunde entscheidet, für welchen Tag er gilt.`);
+  msg(t,`${visible.length} Treffer. Kostenlose Gutscheine (Preisnachlass) stehen nicht in dieser Liste: dafür eine Rabattzeile eintragen und im Gutscheinbestand einlösen. Angezeigt wird das Restguthaben aus der Datenbank. Pro Gutschein wird nur ein Termin geplant; der Kunde entscheidet, für welchen Tag er gilt.`);
  }catch(e){if(epoch===st.epoch){st.loaded=false;st.rows=[];el('wmv2-'+t+'-select').replaceChildren(new Option('Register nicht geladen',''));msg(t,e.message);}}
 }
 function choose(t){
  const st=states[t],v=st.rows.find(v=>v.id===el('wmv2-'+t+'-select').value);
  if(st.committed){msg(t,'Gutschein ist bereits eingelöst. Zuerst im Gutscheinbestand rückbuchen.');return;}
+ if(v&&v.settlement_mode==='discount'){msg(t,'Kostenloser Gutschein: nicht als Gutscheinabzug verrechnen. Rabattzeile auf die Floßmiete eintragen und im Gutscheinbestand einlösen.');return;}
  if(!v){imported(t,{});return;}
  st.plan=normalize({version:1,status:'draft_only',voucher_id:v.id,voucher_number:v.voucher_number,amount_cents:cents(v.balance)});
  el(t+'-panel').dataset.wmVoucherDraft='selected';
@@ -8640,7 +8641,7 @@ function showHistory(id){
  var v=ctl.vouchers.find(function(x){return x.id===id}),box=$('history');if(!v)return;box.hidden=false;box.replaceChildren(h('h3',{text:'Verlauf '+v.voucher_number}));
  var names={issue:'Ausstellung',import:'Übernahme Altbestand',redeem:'Einlösung',reverse:'Rückbuchung',revoke:'Widerruf/Storno'};
  (v.events||[]).forEach(function(e){
-  var p=h('p',{text:de(e.created_at)+' · '+(names[e.event_type]||e.event_type)+' · '+L.money(Math.round(Number(e.amount)*100))+(e.reference_document?' · '+e.reference_document:'')+(e.note?' · '+e.note:'')});
+  var fr=e.event_type==='import'&&isFree(v);var p=h('p',{text:de(e.created_at)+' · '+(fr?'Ausstellung (kostenlos)':(names[e.event_type]||e.event_type))+' · '+L.money(Math.round(Number(e.amount)*100))+(e.reference_document?' · '+e.reference_document:'')+(e.note&&!fr?' · '+e.note:'')});
   var reversed=(v.events||[]).some(function(x){return x.event_type==='reverse'&&x.related_event_id===e.id});
   if(e.event_type==='redeem'&&!reversed&&!v.revoked)p.appendChild(h('button',{type:'button',text:'Einlösung rückbuchen',onclick:function(){
    var reason=window.prompt('Grund der Rückbuchung (z. B. Rechnung storniert):');if(!reason||!reason.trim())return;
@@ -8668,7 +8669,7 @@ function showRedeem(id){
  box.appendChild(h('button',{type:'button',text:'Schließen',onclick:function(){box.hidden=true}}));box.appendChild(out);
 }
 function renderImport(){
- var box=$('import');box.replaceChildren(h('h3',{text:'Altbestand und unentgeltliche Gutscheine übernehmen'}),h('p',{text:'Jeder Eintrag bekommt einen neuen, zufälligen Einlösecode. Alte Codes werden nicht übernommen; bereits verschickte alte PDFs müssen ersetzt werden. Bestehende Registereinträge werden nie überschrieben.'}));
+ var box=$('import');box.replaceChildren(h('h3',{text:'Altbestand übernehmen'}),h('p',{text:'Jeder Eintrag bekommt einen neuen, zufälligen Einlösecode. Alte Codes werden nicht übernommen; bereits verschickte alte PDFs müssen ersetzt werden. Bestehende Registereinträge werden nie überschrieben.'}));
  var shown=0;
  L.presets().forEach(function(p){
   var exists=ctl.vouchers.some(function(v){return (p.number&&v.voucher_number===p.number)||v.source_document_number===p.doc;});
@@ -8686,6 +8687,69 @@ function renderReport(){
   run('Bericht wird erstellt …',async function(){var date=section.querySelector('#gv-rp-date').value,text=await ctl.report(date),url=URL.createObjectURL(new Blob([text],{type:'text/csv;charset=utf-8'})),a=document.createElement('a');a.href=url;a.download='Gutscheine-Restguthaben-'+date+'.csv';a.click();setTimeout(function(){URL.revokeObjectURL(url)},1000);status('Bericht für '+date+' erstellt. Altbestände beginnen mit ihrem Übernahmewert.');});
  }}),h('p',{text:'Enthält Restguthaben, Gültigkeit und ob der Gutschein zum Stichtag abgelaufen war (z. B. für die Ertragsbuchung im Jahresabschluss).'}));
 }
+// Kostenlose Gutscheine (Tombola, Gewinnspiel): Rabattgutschein, bei Einlösung Preisnachlass
+function isFree(v){var m=L.meta(v);return v.purpose==='promotional'&&!!m&&m.free_issue===true;}
+var lastFree=null;
+function fv(id){return section.querySelector('#gv-fr-'+id);}
+function renderFree(){
+ var box=section.querySelector('#gv-free');
+ if(!box){box=h('div',{id:'gv-free',class:'gv-box'});$('import').parentNode.insertBefore(box,$('import'));}
+ var y=Number(A.today().slice(0,4));
+ function fld(id,label,type,val,ph,rows){var i;if(type==='textarea'){i=h('textarea',{id:'gv-fr-'+id,rows:String(rows||3),style:'display:block;width:100%;box-sizing:border-box;padding:9px;margin-top:4px;border:1px solid #cbd5da;border-radius:6px;font:inherit'});}else{i=h('input',{id:'gv-fr-'+id,type:type||'text',placeholder:ph||'',autocomplete:'off'});}i.value=val||'';return h('label',{text:label},[i]);}
+ box.replaceChildren(
+  h('h3',{text:'Kostenlosen Gutschein ausstellen (z. B. Tombola, Gewinnspiel)'}),
+  h('p',{text:'Für Gutscheine ohne Bezahlung. Sie kommen als „Rabattgutschein (unentgeltlich)“ mit echtem Einlösecode ins Register. Einlösen: In der Rechnung eine Rabattzeile auf die Floßmiete (19 %) eintragen und danach hier im Gutscheinbestand über „Einlösen“ buchen. Nicht im Tab „Rechnung erstellen“ als Gutscheinabzug verrechnen, denn ein kostenloser Gutschein mindert die Umsatzsteuer.'}),
+  fld('name','Empfänger (Pflicht; steht im Register, nicht auf dem Gutschein)','text','','z. B. Verein oder Schule'),
+  fld('doc','Anlass für die Buchhaltung (Pflicht)','text','','z. B. Tombola-Spende Dezember 2026'),
+  fld('amount','Wert in EUR','text','','50,00'),
+  fld('until','Gültig bis','date',(y+3)+'-12-31'),
+  fld('recipient','Beschenkte Person auf dem Gutschein (optional)','text','','z. B. Gewinnerin oder Gewinner der Tombola'),
+  fld('greeting','Grußtext (optional, auf dem Begleitblatt)','textarea','','',2),
+  fld('terms','Einlösebedingungen (werden auf den Gutschein gedruckt)','textarea',A.termsFor('value'),'',5),
+  fld('note','Interne Notiz (optional, nicht auf dem Gutschein)','textarea','','',2)
+ );
+ box.appendChild(h('button',{type:'button',text:'Aus dem Entwurf im Gutscheinverkauf übernehmen',onclick:copyFromSales}));
+ box.appendChild(h('button',{type:'button',text:'Vorschau (Entwurf)',onclick:previewFree}));
+ box.appendChild(h('button',{type:'button',text:'Kostenlos verbindlich ausstellen',onclick:issueFree}));
+ box.appendChild(h('div',{class:'gv-out',id:'gv-fr-out'}));
+}
+function frOut(t){fv('out').textContent=t;}
+function copyFromSales(){
+ function s(id){var e=document.getElementById('vs-'+id);return e?String(e.value||''):'';}
+ if(s('kind')&&s('kind')!=='value'){frOut('Kostenlos ausstellen geht hier nur als Wertgutschein mit festem Betrag. Im Entwurf oben ist ein Tourgutschein gewählt.');return;}
+ var map={name:s('buyer'),amount:s('amount'),until:s('until'),recipient:s('recipient'),greeting:s('greeting'),terms:s('terms'),note:s('note')};
+ Object.keys(map).forEach(function(k){if(map[k].trim())fv(k).value=map[k];});
+ frOut('Angaben aus dem Entwurf übernommen. Bitte noch den Anlass für die Buchhaltung eintragen und alles prüfen.');
+}
+function readFree(){
+ var name=fv('name').value.trim(),doc=fv('doc').value.trim(),until=fv('until').value,terms=fv('terms').value.trim(),recipient=fv('recipient').value.trim(),greeting=fv('greeting').value.trim(),note=fv('note').value.trim();
+ if(!name)throw Error('Empfänger angeben.');
+ if(!doc)throw Error('Anlass für die Buchhaltung angeben.');
+ var c=L.cents(fv('amount').value);
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(until)||isNaN(Date.parse(until))||until<A.today())throw Error('Gültigkeitsdatum prüfen und auswählen.');
+ if(!terms||terms.length>700)throw Error('Bedingungen angeben (höchstens 700 Zeichen).');
+ if(name.length>200||doc.length>200||recipient.length>140||greeting.length>200||note.length>600)throw Error('Ein Textfeld ist zu lang.');
+ return {version:1,module:A.MARK,kind:'value',product_label:null,participants:null,tariff:null,amount_cents:c,buyer_name:name,buyer_email:'',recipient:recipient,greeting:greeting,valid_until:until,terms:terms,channel:'admin',internal_note:note,free_issue:true,occasion:doc};
+}
+function previewFree(){
+ try{var r=readFree(),w=window.open('','_blank','width=1050,height=850');if(!w){frOut('Bitte Pop-ups für diese Seite erlauben und noch einmal klicken.');return;}w.opener=null;w.document.write(A.sheet(A.draftVoucher(r),window.WMV_ASSETS,true));w.document.close();w.focus();frOut('Vorschau geöffnet. Der Entwurf ist nicht einlösbar.');}catch(e){frOut(e.message);}
+}
+function issueFree(){
+ var r;try{r=readFree();}catch(e){frOut(e.message);return;}
+ var sig=JSON.stringify(r);
+ if(lastFree&&lastFree.sig===sig){frOut('Dieser Gutschein wurde gerade schon ausgestellt ('+lastFree.number+'). Für einen weiteren Gutschein die Angaben ändern.');return;}
+ if(!window.confirm('Kostenlosen Gutschein verbindlich ausstellen?\n\nEmpfänger: '+r.buyer_name+'\nAnlass: '+r.occasion+'\nWert: '+L.money(r.amount_cents)+'\nGültig bis: '+de(r.valid_until)+'\nArt: Rabattgutschein (unentgeltlich), Einlösung als Preisnachlass\n\nEs wird ein echter Einlösecode erzeugt. Der Eintrag kann später nicht gelöscht, nur widerrufen werden.'))return;
+ var pr={number:null,name:r.buyer_name,email:'',cents:r.amount_cents,issued:A.today(),until:r.valid_until,purpose:'promotional',mode:'discount',doc:r.occasion,terms:r.terms,reasonOf:function(){return sig;}};
+ run('Kostenloser Gutschein wird ausgestellt …',async function(){
+  try{
+   var g=await ctl.importPreset(pr);renderTable();
+   var v=ctl.vouchers.find(function(x){return x.id===g.id;})||g;lastFree={sig:sig,number:v.voucher_number};
+   status('Kostenloser Gutschein ausgestellt: '+v.voucher_number+' ('+L.money(L.orig(v))+').');
+   fv('out').replaceChildren(document.createTextNode('Ausgestellt: '+v.voucher_number+' · '+L.money(L.orig(v))+' · gültig bis '+de(v.valid_until)+' '),h('button',{type:'button',text:'PDF öffnen',onclick:function(){printV(v);}}));
+  }catch(e){frOut(e.message);throw e;}
+ });
+}
+renderFree();
 $('load').onclick=function(){run('Lade Gutscheinbestand …',async function(){await ctl.load();renderTable();status(ctl.vouchers.length+' Gutschein(e) aus der Datenbank geladen.');});};
 renderReport();
 Array.prototype.forEach.call(document.querySelectorAll('.tab'),function(t){if(t.textContent==='Gutscheine')t.addEventListener('click',function(){if(!ctl.vouchers.length&&!busy)$('load').onclick();});});
