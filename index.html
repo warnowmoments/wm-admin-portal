@@ -1267,6 +1267,16 @@ window.WMV2={fallback:true,serialize:()=>({}),block:()=>false,imported:(type,dat
           <input type="checkbox" id="booking-filter-active" checked onchange="bookingRefreshUI()" style="width: 20px; height: 20px; cursor: pointer; accent-color: #1D334A;">
           <label for="booking-filter-active" style="cursor: pointer; font-weight: 600; color: #1D334A; margin: 0;">Nur aktuelle & zukünftige anzeigen</label>
         </div>
+        <div style="display: flex; align-items: center; gap: 10px; background: white; padding: 10px 15px; border-radius: 5px; border: 1px solid #ddd;">
+          <label for="booking-filter-status" style="font-weight: 600; color: #1D334A; margin: 0;">Status</label>
+          <select id="booking-filter-status" onchange="bookingRefreshUI()" style="padding: 6px 10px; border: 2px solid #ddd; border-radius: 5px; font-size: 1em; cursor: pointer;">
+            <option value="">alle</option>
+            <option value="confirmed">nur bestätigte Buchungen</option>
+            <option value="reserved">nur Reservierungen</option>
+            <option value="cancelled">nur stornierte</option>
+          </select>
+        </div>
+        <div id="booking-filter-count" class="hint" style="margin: 0; font-weight: 600;"></div>
       </div>
       <div style="overflow:auto">
         <table class="table-plain">
@@ -1276,8 +1286,8 @@ window.WMV2={fallback:true,serialize:()=>({}),block:()=>false,imported:(type,dat
             <th>Zeitraum</th>
             <th>Kunde</th>
             <th>Ref / gültig bis</th>
-	    <th>Artikel / Leistung</th>
             <th>ID</th>
+            <th>Artikel / Leistung</th>
             <th style="min-width:240px;">Aktion</th>
           </tr>
           </thead>
@@ -2214,6 +2224,11 @@ async function bookingRefreshUI() {
 
   const searchTerm = searchInput ? String(searchInput.value || '').trim().toLowerCase() : '';
   const showActiveOnly = activeOnlyCheckbox ? !!activeOnlyCheckbox.checked : false;
+  const statusFilterEl = document.getElementById('booking-filter-status');
+  const statusFilter = statusFilterEl ? String(statusFilterEl.value || '') : '';
+  // Gleiche Einteilung wie die Statusanzeige in der Liste: alles außer bestätigt/reserviert gilt als storniert
+  const wmStatusGruppe = st => (st === 'confirmed' || st === 'reserved') ? st : 'cancelled';
+  const wmStatusText = st => st === 'confirmed' ? 'bestätigt' : (st === 'reserved' ? 'reserviert' : 'storniert');
 
   const today = new Date();
   today.setHours(0, 0, 0, 0);
@@ -2245,6 +2260,8 @@ async function bookingRefreshUI() {
       status: String(b.status || 'reserved').toLowerCase()
     }))
     .filter(b => {
+      if (statusFilter && wmStatusGruppe(b.status) !== statusFilter) return false;
+
       if (showActiveOnly) {
         const startMs = Number(b.startMs || 0);
         const endMs = Number(b.endMs || 0);
@@ -2259,6 +2276,7 @@ async function bookingRefreshUI() {
           b.ref,
           b.id,
           b.status,
+          wmStatusText(b.status),
           b.note
         ].join(' ').toLowerCase();
 
@@ -2273,8 +2291,11 @@ async function bookingRefreshUI() {
   console.log('DBG bookingRefreshUI currentBookings:', currentBookings);
   console.log('DBG bookingRefreshUI visible bookings:', all);
 
+  const countEl = document.getElementById('booking-filter-count');
+  if (countEl) countEl.textContent = all.length === 1 ? '1 Eintrag' : `${all.length} Einträge`;
+
   if (!all.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="hint">Keine Buchungen gefunden.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="hint">Keine Buchungen gefunden.</td></tr>`;
   } else {
     tbody.innerHTML = all.map(b => {
       const tagCls = b.status === 'confirmed' ? 't-conf' : (b.status === 'reserved' ? 't-res' : 't-canc');
