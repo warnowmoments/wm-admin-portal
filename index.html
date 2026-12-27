@@ -818,6 +818,7 @@ window.WMV2={fallback:true,serialize:()=>({}),block:()=>false,imported:(type,dat
           </div>
         </div>
         <p class="hint" id="auftragsbestaetigung-anzahlung-basis" style="font-weight:600;"></p>
+        <p class="hint" id="auftragsbestaetigung-bezahlt-hinweis" style="font-weight:600;"></p>
         <p class="hint">Standard: Auto-Anzahlung = 50 % der Floßmiete (Positionen „Miete Eventfloß …“, brutto). Zusatzleistungen wie Getränke, Verpflegung, Skipper oder Reinigung zählen nicht mit, sie sind mit der Restzahlung fällig. Rabattzeilen („Discount“, „Rabatt“) und ein eingeplanter Gutschein mindern die Floßmiete. Bei manueller Änderung wird Auto deaktiviert; <button type="button" id="auftragsbestaetigung-anzahlung-auto" style="padding:2px 8px;font-size:0.9em;cursor:pointer;">Vorschlag wieder übernehmen</button></p>
       </div>
     </div>
@@ -1187,9 +1188,11 @@ window.WMV2={fallback:true,serialize:()=>({}),block:()=>false,imported:(type,dat
     <div class="form-section">
       <h2>Buchungen verwalten</h2>
       <div class="info-box">
+        <div id="booking-mode" class="hint" style="margin-bottom:8px;"></div>
         <div class="row">
           <button class="btn btn-secondary" type="button" onclick="bookingCreateFromForm('confirmed')">Buchung speichern (bestätigt)</button>
           <button class="btn btn-muted" type="button" onclick="bookingCreateFromForm('reserved')">Buchung speichern (reserviert)</button>
+          <button class="btn btn-muted" type="button" onclick="bookingFormLeeren()">Formular leeren (neue Buchung)</button>
         </div>
 
         <div class="row" style="margin-top:10px;">
@@ -1200,6 +1203,17 @@ window.WMV2={fallback:true,serialize:()=>({}),block:()=>false,imported:(type,dat
           <div class="form-group">
             <label for="booking-ref">Referenz (optional)</label>
             <input id="booking-ref" placeholder="z.B. AB-2026-001 / A-2026-001">
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="form-group">
+            <label for="booking-email">E-Mail (optional)</label>
+            <input id="booking-email" type="email" placeholder="leer lassen, wenn unbekannt">
+          </div>
+          <div class="form-group">
+            <label for="booking-phone">Telefon (optional)</label>
+            <input id="booking-phone" placeholder="leer lassen, wenn unbekannt">
           </div>
         </div>
 
@@ -1396,6 +1410,7 @@ window.WMV2={fallback:true,serialize:()=>({}),block:()=>false,imported:(type,dat
       <div class="wm-modal-actions">
         <button class="btn btn-muted" type="button" onclick="WMK_CAL.editInBuchungen()">Im Tab „Buchungen“ bearbeiten</button>
         <button class="btn btn-secondary" type="button" onclick="WMK_CAL.setConfirmed()">Auf „bestätigt“ setzen</button>
+        <button class="btn btn-muted" type="button" onclick="WMK_CAL.googleAbgleich()">Mit Google-Kalender abgleichen</button>
         <button class="btn btn-danger" type="button" onclick="WMK_CAL.cancelBooking()">Stornieren</button>
         <button class="btn btn-danger" type="button" onclick="WMK_CAL.deleteBooking()">Löschen</button>
       </div>
@@ -1536,6 +1551,7 @@ var abDepositAuto = true;
   let currentBookings = [];
 
   function bookingUid() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
     return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
       var r = Math.random() * 16 | 0, v = c == 'x' ? r : (r & 0x3 | 0x8);
       return v.toString(16);
@@ -1666,7 +1682,36 @@ async function bookingUpsert(obj) {
     offerValidUntilIso: obj.offerValidUntilIso || obj.offer_valid_until || null
   };
 
-  const previous = currentBookings.find(x => x.id === normalized.id) || null;
+  // Stand in der Datenbank lesen (27.12.2026). Vorher wurden E-Mail, Telefon und die
+  // Google-Termin-Nummer bei fast jedem Speichern geleert, und Status/Zeit wurden mit einer
+  // eventuell veralteten Liste verglichen.
+  let dbAlt = null;
+  if (typeof sb !== "undefined" && sb && normalized.id) {
+    try {
+      const { data: altRow, error: altErr } = await sb.from("wm_bookings").select("*").eq("id", normalized.id).maybeSingle();
+      if (!altErr) dbAlt = altRow || null;
+    } catch (e) {
+      console.warn("bookingUpsert: bisheriger Stand nicht lesbar", e);
+    }
+  }
+  const wmHatFeld = (...keys) => keys.some(k => Object.prototype.hasOwnProperty.call(obj, k) && obj[k] !== undefined);
+  if (dbAlt) {
+    if (!wmHatFeld("googleEventId", "google_event_id")) normalized.googleEventId = dbAlt.google_event_id || null;
+    if (!wmHatFeld("googleSyncedAt", "google_synced_at")) normalized.googleSyncedAt = dbAlt.google_synced_at || null;
+    if (!wmHatFeld("googleSyncError", "google_sync_error")) normalized.googleSyncError = dbAlt.google_sync_error || null;
+    if (!wmHatFeld("calendarSequence", "calendar_sequence")) normalized.calendarSequence = dbAlt.calendar_sequence ?? 0;
+    if (!String(normalized.customerEmail || "").trim()) normalized.customerEmail = dbAlt.customer_email || null;
+    if (!String(normalized.customerPhone || "").trim()) normalized.customerPhone = dbAlt.customer_phone || null;
+  }
+
+  const previous = dbAlt
+    ? {
+        status: dbAlt.status,
+        note: dbAlt.note || "",
+        startMs: dbAlt.start_time ? new Date(dbAlt.start_time).getTime() : null,
+        endMs: dbAlt.end_time ? new Date(dbAlt.end_time).getTime() : null
+      }
+    : (currentBookings.find(x => x.id === normalized.id) || null);
   const oldStatus = String(previous?.status || "").toLowerCase();
   const newStatus = normalized.status;
 
@@ -1679,7 +1724,7 @@ async function bookingUpsert(obj) {
 
   const noteChanged =
     !!previous &&
-    String(previous.note ?? "") !== String(normalized.note ?? "");
+    String(previous.note || "") !== String(normalized.note || "");
 
   const idx = currentBookings.findIndex(x => x.id === normalized.id);
   if (idx >= 0) {
@@ -2556,6 +2601,11 @@ async function requestEditAction(id) {
       return;
     }
 
+    // 27.12.2026: Neues Angebot immer mit leerem Formular beginnen. Vorher blieben Nummer,
+    // Dokument und Buchung des zuletzt geöffneten Angebots stehen und wurden überschrieben.
+    resetAngebotForm(new Date().toISOString().split('T')[0]);
+    if (data.customer_phone) setIfExists('angebot-kunde-telefon', data.customer_phone);
+
     const angebotNameEl = document.getElementById('angebot-kunde-name');
     const angebotEmailEl = document.getElementById('angebot-kunde-email');
     const angebotLeistungEl = document.getElementById('angebot-leistung');
@@ -2631,6 +2681,15 @@ async function requestEditAction(id) {
     if (typeof requestsRefreshUI === 'function') {
       try { await requestsRefreshUI(); } catch (e) { console.error(e); }
     }
+
+    // 27.12.2026: Hat die Anfragenliste die Reservierung gerade erst angelegt, das Angebot damit
+    // verbinden (sonst entsteht beim Speichern eine zweite Reservierung)
+    try {
+      if (!String(getVal('angebot-booking-id') || '').trim()) {
+        const { data: frisch } = await sb.from('wm_booking_requests').select('converted_to_booking_id').eq('id', id).maybeSingle();
+        if (frisch && frisch.converted_to_booking_id) setIfExists('angebot-booking-id', frisch.converted_to_booking_id);
+      }
+    } catch (e) { console.warn(e); }
 
   } catch (e) {
     console.error('requestEditAction Fehler:', e);
@@ -3233,6 +3292,9 @@ function updateOfferBookingCheck(forceMessage = false) {
 }
 
 async function ensureOfferReservation({ reason = "save", forceCheckMessage = false } = {}) {
+  if (typeof loadBookingsFromCloud === "function") {
+    try { await loadBookingsFromCloud(); } catch (e) { console.warn(e); }
+  }
   const bookingId = getVal("angebot-booking-id").trim();
   const startLocal = getVal("angebot-booking-start").trim();
   const endLocal = getVal("angebot-booking-end").trim();
@@ -3260,23 +3322,28 @@ async function ensureOfferReservation({ reason = "save", forceCheckMessage = fal
 
   let chk = updateOfferBookingCheck(forceCheckMessage);
 
-  if (!chk.ok) {
-    if (hasExistingReservation && startLocal && endLocal) {
-      const startD = dtLocalToDate(startLocal);
-      const endD = dtLocalToDate(endLocal);
-
-      if (startD && endD) {
-        chk = {
-          ok: true,
-          startMs: startD.getTime(),
-          endMs: endD.getTime()
-        };
-      }
-    }
+  // 27.12.2026: Eine Überschneidung wird nicht mehr still übergangen, sondern erfragt.
+  if (!chk.ok && Array.isArray(chk.conflicts) && chk.conflicts.length) {
+    const liste = chk.conflicts.slice(0, 6).map(k => '• ' + wmBuchungKurz(k)).join('\n');
+    const ok = confirm(
+      'Im Zeitraum des Angebots liegt schon ' + (chk.conflicts.length === 1 ? 'eine Buchung' : chk.conflicts.length + ' Buchungen') + ':\n' +
+      liste + '\n\nTrotzdem reservieren und speichern?'
+    );
+    if (ok) chk = { ok: true, startMs: chk.startMs, endMs: chk.endMs, conflicts: [] };
   }
 
   if (!chk.ok) {
     return false;
+  }
+
+  if (hasExistingReservation) {
+    const passt = await wmBuchungsbezugPruefen({
+      dokument: 'Das Angebot ' + (getVal("angebot-nummer").trim() || ''),
+      bookingId,
+      startLocal,
+      kundeName: getVal("angebot-kunde-name").trim()
+    });
+    if (!passt) return false;
   }
 
   const id = bookingId || getOrCreateOfferBookingId();
@@ -3308,16 +3375,18 @@ const note = joinBookingNoteParts(
 
   // Leere Felder im Angebot dürfen E-Mail und Telefon einer bestehenden Buchung nicht löschen
   const bisherigeBuchung = bookingFindById(id);
+  // 27.12.2026: Eine bestätigte Buchung bleibt bestätigt und behält Referenz (AB/Rechnung) und Notiz
+  const warBestaetigt = String(bisherigeBuchung?.status || '').toLowerCase() === 'confirmed';
 
   await bookingUpsert({
     id,
     resourceId: BOOKING.RESOURCE_ID || BOOKING.RESOURCEID,
-    status: "reserved",
+    status: warBestaetigt ? "confirmed" : "reserved",
     customer,
     customer_email: customer_email || bisherigeBuchung?.customerEmail || bisherigeBuchung?.customer_email || null,
     customer_phone: customer_phone || bisherigeBuchung?.customerPhone || bisherigeBuchung?.customer_phone || null,
-    ref,
-    note,
+    ref: (warBestaetigt && /^(AB|RE)-/i.test(String(bisherigeBuchung?.ref || '').trim())) ? String(bisherigeBuchung.ref).trim() : ref,
+    note: warBestaetigt ? (bisherigeBuchung?.note || note) : note,
     startMs: chk.startMs,
     endMs: chk.endMs,
     offerNumber: ref,
@@ -3414,7 +3483,21 @@ async function ensureBookingConfirmedForAB({ mode = "preview" } = {}) {
 
   const customerEmail = getVal('auftragsbestaetigung-kunde-email').trim();
   const abItems = collectItems('auftragsbestaetigung');
+  if (typeof loadBookingsFromCloud === 'function') {
+    try { await loadBookingsFromCloud(); } catch (e) { console.warn(e); }
+  }
   const existingBooking = bookingFindById(bid);
+
+  // 27.12.2026: Passt die verknüpfte Buchung nicht zur AB (anderer Tag oder Kunde), erst nachfragen
+  if (existingBooking) {
+    const passt = await wmBuchungsbezugPruefen({
+      dokument: 'Die Auftragsbestätigung ' + abNr,
+      bookingId: bid,
+      startLocal: getVal('auftragsbestaetigung-booking-start'),
+      kundeName: getVal('auftragsbestaetigung-kunde-name').trim()
+    });
+    if (!passt) return false;
+  }
 
   if (!existingBooking) {
     console.warn('AB-Buchung nicht gefunden:', bid);
@@ -3944,7 +4027,33 @@ async function saveDocumentToSupabase({ type, number, customerName, content, hid
     content
   };
 
-  const knownId = String(document.getElementById(hiddenIdField)?.value || '').trim();
+  let knownId = String(document.getElementById(hiddenIdField)?.value || '').trim();
+  const dokName = ({ angebot: 'Angebot', auftragsbestaetigung: 'Auftragsbestätigung', rechnung: 'Rechnung', gutschrift: 'Gutschrift' })[String(type)] || String(type);
+
+  // 27.12.2026: Gehört die gemerkte Dokument-ID zu einer anderen Nummer, wird das alte Dokument
+  // nicht mehr überschrieben. Ein anderer Kundenname wird vor dem Überschreiben erfragt.
+  if (knownId) {
+    const { data: altDok } = await sb.from('wm_documents').select('id, type, number, customer_name').eq('id', knownId).maybeSingle();
+    if (!altDok) {
+      knownId = '';
+    } else if (String(altDok.number || '').trim() !== normalizedNumber || String(altDok.type || '') !== String(type)) {
+      const ok = confirm(
+        `Das Formular war noch mit ${dokName} ${altDok.number} verbunden` +
+        (altDok.customer_name ? ` (${altDok.customer_name})` : '') + '.\n\n' +
+        `OK = als eigenes Dokument ${normalizedNumber} speichern, ${altDok.number} bleibt unverändert\n` +
+        'Abbrechen = nichts speichern'
+      );
+      if (!ok) return { ok: false, cancelled: true };
+      knownId = '';
+      setIfExists(hiddenIdField, '');
+    } else if (!wmKundeGleich(altDok.customer_name, customerName)) {
+      const ok = confirm(
+        `${dokName} ${normalizedNumber} ist für „${altDok.customer_name}“ gespeichert, das Formular nennt „${customerName}“.\n\n` +
+        'OK = überschreiben\nAbbrechen = nichts speichern'
+      );
+      if (!ok) return { ok: false, cancelled: true };
+    }
+  }
 
   // 1. Wenn wir die exakte Supabase-ID bereits haben -> direkt updaten
   if (knownId) {
@@ -3977,8 +4086,16 @@ async function saveDocumentToSupabase({ type, number, customerName, content, hid
     return { ok: false, duplicate: true };
   }
 
-  // 4. Eindeutiger Treffer -> updaten
+  // 4. Eindeutiger Treffer -> updaten (bei anderem Kundennamen erst nachfragen, 27.12.2026)
   if ((matches || []).length === 1) {
+    const { data: treffer } = await sb.from('wm_documents').select('customer_name').eq('id', matches[0].id).maybeSingle();
+    if (treffer && !wmKundeGleich(treffer.customer_name, customerName)) {
+      const ok = confirm(
+        `Unter der Nummer ${normalizedNumber} ist schon ein Dokument für „${treffer.customer_name}“ gespeichert, das Formular nennt „${customerName}“.\n\n` +
+        'OK = überschreiben\nAbbrechen = nichts speichern (für ein neues Dokument zuerst „Neuer Vorgang“ drücken)'
+      );
+      if (!ok) return { ok: false, cancelled: true };
+    }
     const { data, error } = await sb
       .from('wm_documents')
       .update(payload)
@@ -4001,6 +4118,63 @@ async function saveDocumentToSupabase({ type, number, customerName, content, hid
   if (error) throw error;
   setIfExists(hiddenIdField, data.id);
   return { ok: true, id: data.id, mode: 'insert' };
+}
+
+// 27.12.2026: Was zu einer AB wirklich eingegangen ist, laut Bankabstimmung (Skript 61, Rückerstattungen
+// abgezogen). Ohne Skript 61 der Zahlungsstand der Zahlungsübersicht. null = keine AB-Nummer.
+async function wmAbZahlungseingang(abNummer) {
+  const ab = String(abNummer || '').trim();
+  if (!ab || typeof sb === 'undefined' || !sb) return null;
+  const rund = n => Math.round(Math.max(0, Number(n) || 0) * 100) / 100;
+  try {
+    const { data: z, error } = await sb.rpc('wm_ab_zahlungseingang', { p_ab: ab });
+    if (!error && z && z.bezahlt !== undefined && z.bezahlt !== null) {
+      return { ab, bezahlt: rund(z.bezahlt), zahlungen: Array.isArray(z.zahlungen) ? z.zahlungen : [], quelle: 'bank' };
+    }
+    const { data: cts, error: ctErr } = await sb.from('commercial_transactions').select('id').eq('ab_number', ab);
+    if (ctErr) throw ctErr;
+    const ids = (cts || []).map(c => c.id);
+    if (!ids.length) return { ab, bezahlt: 0, zahlungen: [], quelle: 'keine-akte' };
+    const { data: pays, error: payErr } = await sb.from('payments').select('deposit_paid, final_paid').in('commercial_transaction_id', ids);
+    if (payErr) throw payErr;
+    const summe = Math.max(0, ...(pays || []).map(x => Number(x.deposit_paid || 0) + Number(x.final_paid || 0)), 0);
+    return { ab, bezahlt: rund(summe), zahlungen: [], quelle: 'zahlungsuebersicht' };
+  } catch (e) {
+    console.warn('Zahlungseingang zur AB konnte nicht geladen werden', e);
+    return { ab, fehler: true, bezahlt: 0, zahlungen: [] };
+  }
+}
+
+function wmZahlungenText(z) {
+  if (!z || !Array.isArray(z.zahlungen) || !z.zahlungen.length) return '';
+  const d = v => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(v || '')); return m ? m[3] + '.' + m[2] + '.' + m[1] : String(v || ''); };
+  const e = v => Number(v || 0).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' });
+  if (z.zahlungen.length === 1) return 'am ' + d(z.zahlungen[0].datum);
+  return z.zahlungen.map(x => d(x.datum) + ': ' + e(x.betrag)).join(', ');
+}
+
+function wmAbZahlungHinweis(z) {
+  const el = document.getElementById('auftragsbestaetigung-bezahlt-hinweis');
+  if (!el) return;
+  const e = v => Number(v || 0).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' });
+  el.style.color = '#1D334A';
+  if (!z) { el.textContent = ''; return; }
+  if (z.fehler) {
+    el.style.color = '#b3261e';
+    el.textContent = 'Der Zahlungseingang zu ' + z.ab + ' konnte nicht geladen werden. Die AB zeigt deshalb keine Zahlung an. Bitte im Zahlungstool prüfen.';
+    return;
+  }
+  const quelle = z.quelle === 'bank' ? 'Bankabstimmung' : 'Zahlungsübersicht';
+  const liste = wmZahlungenText(z);
+  el.textContent = z.bezahlt > 0.005
+    ? 'Laut ' + quelle + ' zu ' + z.ab + ' eingegangen: ' + e(z.bezahlt) + (liste ? ' (' + liste + ')' : '') + '. Die AB zeigt das unter „Zahlung (Anzahlung)“ an.'
+    : 'Zu ' + z.ab + ' ist laut ' + quelle + ' noch keine Zahlung eingegangen.';
+}
+
+function wmKundeGleich(a, b) {
+  const x = String(a || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const y = String(b || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  return !x || !y || x === y || (x.length >= 3 && y.length >= 3 && (x.includes(y) || y.includes(x)));
 }
 
 function roundMoney(value) {
@@ -4533,7 +4707,7 @@ async function saveAngebotJsonLocally() {
     const ok = await ensureOfferReservation({ reason: 'save', forceCheckMessage: true });
 
     if (!ok) {
-      alert("Angebot kann nicht gespeichert werden: Zeitraum ungültig/belegt oder Gültig bis fehlt.");
+      alert("Angebot wurde nicht gespeichert: Zeitraum ungültig oder belegt, „Gültig bis“ fehlt oder das Speichern wurde abgebrochen.");
       return;
     }
   }
@@ -5342,6 +5516,7 @@ function loadAngebotJsonForAngebot(event) {
     try {
       const angebot = JSON.parse(r.result);
       window.WMV2.imported("angebot", angebot); // WMV2-HOOK
+      setIfExists('angebot-document-id', '');
       
       setIfExists('angebot-nummer', angebot.nummer || '');
       setIfExists('angebot-datum', angebot.datum || '');
@@ -5410,6 +5585,7 @@ function loadAuftragsbestaetigungJsonForAB(event) {
     try {
       const ab = JSON.parse(r.result);
       window.WMV2.imported("auftragsbestaetigung", ab); // WMV2-HOOK
+      setIfExists('auftragsbestaetigung-document-id', '');
       
       setIfExists('auftragsbestaetigung-nummer', ab.nummer || '');
       setIfExists('auftragsbestaetigung-datum', ab.datum || '');
@@ -5480,6 +5656,7 @@ function loadRechnungJsonForRechnung(event) {
     try {
       const re = JSON.parse(r.result);
       window.WMV2.imported("rechnung", re); // WMV2-HOOK
+      setIfExists('rechnung-document-id', '');
       
       setIfExists('rechnung-nummer', re.nummer || '');
       setIfExists('rechnung-datum', re.datum || '');
@@ -5570,6 +5747,9 @@ function loadAngebotJsonForAuftragsbestaetigung(event) {
 function fuelleAuftragsbestaetigungAusAngebot(angebot) {
   if (!angebot || !angebot.kunde) { alert("Angebotsdaten unvollständig."); return; }
   window.WMV2.imported("auftragsbestaetigung", angebot); // WMV2-HOOK
+  // 27.12.2026: Eine neue AB beginnt ohne Nummer und Dokument der zuletzt geöffneten AB
+  setIfExists("auftragsbestaetigung-nummer", "");
+  setIfExists("auftragsbestaetigung-document-id", "");
 
   setIfExists("auftragsbestaetigung-kunde-name", angebot.kunde.name || "");
   setIfExists("auftragsbestaetigung-kunde-adresse", angebot.kunde.adresse || "");
@@ -5577,7 +5757,7 @@ function fuelleAuftragsbestaetigungAusAngebot(angebot) {
   setIfExists("auftragsbestaetigung-kunde-ort", angebot.kunde.ort || "");
   setIfExists("auftragsbestaetigung-kunde-email", angebot.kunde.email || "");
   setIfExists("auftragsbestaetigung-kunde-nr", String(angebot.kunde?.kundennummer ?? ''));
-  setIfExists("auftragsbestaetigung-kunde-telefon", angebot.kunde.phonel || "");
+  setIfExists("auftragsbestaetigung-kunde-telefon", angebot.kunde.phone || angebot.kunde.telefon || "");
 
   setIfExists("auftragsbestaetigung-leistung", angebot.leistungsdatum || "");
   setIfExists("auftragsbestaetigung-referenz-angebot", angebot.nummer || "");
@@ -5655,6 +5835,9 @@ function loadAuftragsbestaetigungJsonForRechnung(event) {
 async function fuelleRechnungAusAuftragsbestaetigung(ab) {
   if (!ab) return;
   window.WMV2.imported("rechnung", ab); // WMV2-HOOK
+  // 27.12.2026: Eine neue Rechnung beginnt ohne Nummer und Dokument der zuletzt geöffneten Rechnung
+  setIfExists("rechnung-nummer", "");
+  setIfExists("rechnung-document-id", "");
 
   const rechnungBookingId =
     ab.bookingId ||
@@ -5722,14 +5905,15 @@ async function fuelleRechnungAusAuftragsbestaetigung(ab) {
 
   try {
     if (typeof resolveDocumentBookingContext === "function") {
-      const context = await resolveDocumentBookingContext("rechnung", {
+      // 27.12.2026: Aufruf korrigiert, die Funktion erwartet { type, data }
+      const context = await resolveDocumentBookingContext({ type: "rechnung", data: {
         nummer: getVal("rechnung-nummer") || "",
         bookingId: rechnungBookingId || null,
         referenzAuftragsbestaetigung: ab.nummer || "",
         referenzAngebot: ab.referenzAngebot || "",
         kunde: ab.kunde || {},
         positionen: Array.isArray(ab.positionen) ? ab.positionen : []
-      });
+      } });
 
       actualPaid = Number(context?.actualDepositPaid || 0);
     }
@@ -5774,59 +5958,231 @@ async function fuelleRechnungAusAuftragsbestaetigung(ab) {
  *  BUCHUNGEN PANEL
  *  ========================= */
 async function bookingCreateFromForm(status, editIdOverride = null) {
+  // Neu am 27.12.2026: Eine bestehende Buchung wird nur nach Rückfrage auf einen anderen Tag,
+  // Kunden oder eine andere Referenz umgeschrieben. Positionen aus Angebot oder AB werden nur
+  // angehängt, wenn das Dokument zu genau dieser Buchung gehört. E-Mail und Telefon kommen aus
+  // dem Formular, nicht mehr aus dem Angebotsformular.
   const msgEl = document.getElementById("booking-msg");
+  const meldung = (html) => { if (msgEl) msgEl.innerHTML = html; };
+  if (bookingCreateFromForm._laeuft) return;
+
   const customer = getVal('booking-customer').trim();
   const ref = getVal('booking-ref').trim();
+  const email = getVal('booking-email').trim();
+  const phone = getVal('booking-phone').trim();
   const baseNote = getVal('booking-note').trim();
-const itemsNote = buildBookingItemsNote('angebot') || buildBookingItemsNote('auftragsbestaetigung');
-const note = joinBookingNoteParts(baseNote, itemsNote);
 
   const startD = dtLocalToDate(getVal("booking-start"));
   const endD = dtLocalToDate(getVal("booking-end"));
   if (!startD || !endD) {
-    if (msgEl) msgEl.innerHTML = `<span class="status-bad">Bitte Start/Ende setzen.</span>`;
+    meldung(`<span class="status-bad">Bitte Start/Ende setzen.</span>`);
+    return;
+  }
+  if (!(startD.getTime() < endD.getTime())) {
+    meldung(`<span class="status-bad">Ende muss nach Start liegen.</span>`);
     return;
   }
 
-  let theId = editIdOverride || (document.getElementById("booking-edit-id") ? document.getElementById("booking-edit-id").value.trim() : "");
-  if (!theId) theId = bookingUid();
-
-  const nowMs = Date.now();
-  const obj = {
-    id: theId,
-    customer,
-    customer_email: (getVal("booking-customer-email") || getVal("angebot-kunde-email") || getVal("ab-kunde-email") || "").trim(),
-    ref,
-    note,
-    startMs: startD.getTime(),
-    endMs: endD.getTime(),
-    status: status,
-    resourceId: BOOKING.RESOURCE_ID,
-    updatedAt: nowMs
-  };
-
-  if (!editIdOverride && (!document.getElementById("booking-edit-id") || !document.getElementById("booking-edit-id").value.trim())) {
-    obj.created_at = nowMs;
-  }
-
-  obj.offerValidUntilIso = getVal("booking-valid-until");
-
+  bookingCreateFromForm._laeuft = true;
   try {
+    if (typeof loadBookingsFromCloud === 'function') {
+      try { await loadBookingsFromCloud(); } catch (e) { console.warn(e); }
+    }
+
+    let theId = editIdOverride || (document.getElementById("booking-edit-id")?.value || "").trim();
+    let alt = null;
+    if (theId) {
+      alt = await wmBuchungAusDb(theId);
+      if (!alt) theId = "";
+    }
+    const istNeu = !theId;
+    if (istNeu) theId = bookingUid();
+
+    let itemsNote = "";
+    if (!/Artikel\s*\/\s*Leistung/i.test(baseNote)) {
+      if ((getVal('angebot-booking-id') || '').trim() === theId) itemsNote = buildBookingItemsNote('angebot');
+      else if ((getVal('auftragsbestaetigung-booking-id') || '').trim() === theId) itemsNote = buildBookingItemsNote('auftragsbestaetigung');
+    }
+    const note = joinBookingNoteParts(baseNote, itemsNote);
+
+    if (alt) {
+      const altStartMs = alt.start_time ? new Date(alt.start_time).getTime() : null;
+      const tagAnders = !altStartMs || wmTag(altStartMs) !== wmTag(startD.getTime());
+      const kundeAnders = !wmNamenPassen(alt.customer, customer);
+      const refAnders = String(alt.ref || '').trim() !== ref;
+      if (tagAnders || kundeAnders || refAnders) {
+        const altRef = String(alt.ref || '').trim();
+        const dokHinweis = /^(A|AB|RE)-/i.test(altRef)
+          ? `\n\nZu dieser Buchung gehört ${altRef}. Angebot, AB und Zahlungen bleiben an dieser Buchung.`
+          : '';
+        const ok = confirm(
+          'Achtung: Du änderst eine BESTEHENDE Buchung.\n\n' +
+          'Bisher: ' + wmBuchungKurz(alt) + '\n' +
+          'Neu:    ' + wmBuchungKurz({ start_time: startD.toISOString(), end_time: endD.toISOString(), customer, ref, status }) +
+          dokHinweis +
+          '\n\nOK = diese Buchung ändern\nAbbrechen = nichts speichern. Für eine neue Buchung zuerst „Formular leeren (neue Buchung)“ drücken.'
+        );
+        if (!ok) {
+          meldung(`<span class="status-bad">Nicht gespeichert.</span>`);
+          return;
+        }
+      }
+    }
+
+    if (bookingIsBlockingStatus(status)) {
+      const konflikte = bookingConflicts(startD.getTime(), endD.getTime(), theId);
+      if (konflikte.length) {
+        const liste = konflikte.slice(0, 6).map(k => '• ' + wmBuchungKurz(k)).join('\n');
+        const ok = confirm(
+          'Im gewählten Zeitraum liegt schon ' + (konflikte.length === 1 ? 'eine Buchung' : konflikte.length + ' Buchungen') + ':\n' +
+          liste + '\n\nTrotzdem speichern?'
+        );
+        if (!ok) {
+          meldung(`<span class="status-bad">Nicht gespeichert (Überschneidung).</span>`);
+          return;
+        }
+      }
+    }
+
+    const nowMs = Date.now();
+    const obj = {
+      id: theId,
+      customer,
+      customer_email: email,
+      customer_phone: phone,
+      ref,
+      note,
+      startMs: startD.getTime(),
+      endMs: endD.getTime(),
+      status: status,
+      resourceId: BOOKING.RESOURCE_ID,
+      updatedAt: nowMs
+    };
+    if (istNeu) obj.created_at = nowMs;
+    obj.offerValidUntilIso = getVal("booking-valid-until");
+
     await bookingUpsert(obj);
-
-    if (msgEl) {
-      msgEl.innerHTML = `<span class="status-ok">Erfolgreich ${editIdOverride ? 'aktualisiert' : 'gespeichert'}.</span> <span class="mono">${escapeHtml(theId)}</span>`;
-    }
-
-    const editField = document.getElementById("booking-edit-id");
-    if (editField) {
-      editField.value = "";
-    }
-
+    bookingFormLeeren();
+    meldung(`<span class="status-ok">Erfolgreich ${istNeu ? 'neu angelegt' : 'aktualisiert'}.</span> <span class="mono">${escapeHtml(theId)}</span>`);
     await bookingRefreshUI();
   } catch (e) {
     console.error("bookingCreateFromForm Fehler:", e);
-    if (msgEl) msgEl.innerHTML = `<span class="status-bad">Speichern fehlgeschlagen.</span>`;
+    meldung(`<span class="status-bad">Speichern fehlgeschlagen.</span>`);
+  } finally {
+    bookingCreateFromForm._laeuft = false;
+  }
+}
+
+// ---- Hilfen gegen Verwechslungen (27.12.2026) ----
+async function wmBuchungAusDb(id) {
+  if (!id || typeof sb === 'undefined' || !sb) return null;
+  try {
+    const { data, error } = await sb.from('wm_bookings').select('*').eq('id', id).maybeSingle();
+    if (error) return null;
+    return data || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function wmTag(ms) {
+  const d = new Date(Number(ms));
+  if (isNaN(d.getTime())) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function wmNameNorm(name) {
+  return String(name || '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+// Namen passen, wenn sie gleich sind oder einer im anderen steckt (z. B. mit Firmenzusatz)
+function wmNamenPassen(a, b) {
+  const x = wmNameNorm(a), y = wmNameNorm(b);
+  if (x === y) return true;
+  if (x.length >= 3 && y.length >= 3 && (x.includes(y) || y.includes(x))) return true;
+  return false;
+}
+
+function wmBuchungKurz(b) {
+  if (!b) return '–';
+  const startMs = b.startMs ?? (b.start_time ? new Date(b.start_time).getTime() : null);
+  const endMs = b.endMs ?? (b.end_time ? new Date(b.end_time).getTime() : null);
+  const pad = n => String(n).padStart(2, '0');
+  const d = startMs ? new Date(startMs) : null;
+  const e = endMs ? new Date(endMs) : null;
+  const zeit = d
+    ? `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}` +
+      (e ? `–${pad(e.getHours())}:${pad(e.getMinutes())}` : '')
+    : 'ohne Zeit';
+  const st = { confirmed: 'bestätigt', reserved: 'reserviert', cancelled: 'storniert' }[String(b.status || '').toLowerCase()] || String(b.status || '');
+  return [zeit, String(b.customer || '').trim() || 'ohne Name', String(b.ref || '').trim() ? 'Ref ' + String(b.ref).trim() : 'ohne Referenz', st]
+    .filter(Boolean).join(' · ');
+}
+
+// Prüft vor dem Speichern eines Dokuments, ob die verknüpfte Buchung zum Dokument passt.
+// Gibt true zurück, wenn alles passt oder nach Rückfrage verknüpft werden soll.
+async function wmBuchungsbezugPruefen({ dokument, bookingId, startLocal, kundeName }) {
+  if (!bookingId) return true;
+  const b = await wmBuchungAusDb(bookingId);
+  if (!b) return true;
+  const startD = startLocal ? dtLocalToDate(startLocal) : null;
+  const bStart = b.start_time ? new Date(b.start_time).getTime() : null;
+  const tagAnders = !!(startD && bStart && wmTag(bStart) !== wmTag(startD.getTime()));
+  const kundeAnders = !!(String(kundeName || '').trim() && String(b.customer || '').trim() &&
+    !wmNamenPassen(b.customer, kundeName));
+  if (!tagAnders && !kundeAnders) return true;
+  return confirm(
+    `Achtung: ${dokument} ist mit einer Buchung verbunden, die nicht dazu passt.\n\n` +
+    'Buchung: ' + wmBuchungKurz(b) + '\n' +
+    'Dokument: ' + (startD ? wmBuchungKurz({ startMs: startD.getTime(), customer: kundeName, status: '' }) : String(kundeName || '')) +
+    '\n\nOK = trotzdem mit dieser Buchung verbinden und speichern\n' +
+    'Abbrechen = nichts speichern. Für ein neues Dokument zuerst „Neuer Vorgang“ drücken.'
+  );
+}
+
+function bookingFormLeeren() {
+  ['booking-customer', 'booking-email', 'booking-phone', 'booking-ref', 'booking-start', 'booking-end',
+    'booking-note', 'booking-valid-until', 'booking-edit-id'].forEach(id => setIfExists(id, ''));
+  const msgEl = document.getElementById('booking-msg');
+  if (msgEl) msgEl.innerHTML = '';
+  bookingModeAnzeigen();
+}
+
+function bookingModeAnzeigen() {
+  const el = document.getElementById('booking-mode');
+  if (!el) return;
+  const id = (document.getElementById('booking-edit-id')?.value || '').trim();
+  const key = id || '-';
+  if (el.dataset.key === key) return;
+  el.dataset.key = key;
+  if (!id) {
+    el.innerHTML = '<span class="status-ok">Neue Buchung</span> – Speichern legt eine neue Buchung an.';
+    return;
+  }
+  const b = bookingFindById(id);
+  el.innerHTML = '<span class="status-bad">Bearbeitung der bestehenden Buchung:</span> ' +
+    escapeHtml(b ? wmBuchungKurz(b) : id) +
+    ' – Speichern ändert diese Buchung. Für eine neue Buchung „Formular leeren (neue Buchung)“ drücken.';
+}
+setInterval(function () { try { bookingModeAnzeigen(); } catch (e) {} }, 700);
+
+async function bookingGoogleAbgleich(id) {
+  if (!id) return;
+  if (typeof sb === 'undefined' || !sb) { alert('Supabase ist nicht verbunden.'); return; }
+  try {
+    const { error } = await sb.functions.invoke('smart-api', { body: { booking_id: id } });
+    if (error) throw error;
+    const b = await wmBuchungAusDb(id);
+    if (typeof bookingRefreshUI === 'function') await bookingRefreshUI();
+    if (b && b.google_sync_error) {
+      alert('Google-Abgleich gemeldet mit Fehler: ' + b.google_sync_error);
+    } else {
+      alert('Google-Abgleich ausgeführt für: ' + wmBuchungKurz(b) + '\nBitte im Google-Kalender kontrollieren.');
+    }
+  } catch (e) {
+    console.error('Google-Abgleich Fehler', e);
+    alert('Google-Abgleich fehlgeschlagen: ' + (e.message || e));
   }
 }
 
@@ -5852,6 +6208,8 @@ async function savePublicCalendarToSupabase() {
       return;
     }
 
+    // 27.12.2026: erst den aktuellen Stand laden, damit ein länger offener Tab keine neueren Buchungen entfernt
+    if (typeof loadBookingsFromCloud === 'function') await loadBookingsFromCloud();
     const all = typeof bookingLoadAll === 'function' ? bookingLoadAll() : [];
     const events = all
       .filter(b => b && b.resourceId === BOOKING.RESOURCE_ID)
@@ -6131,6 +6489,9 @@ async function generatePreview(type) {
   }
   if (type === "auftragsbestaetigung") {
     ensureBookingConfirmedForAB({mode:"preview"});
+    // 27.12.2026: eingegangene Zahlungen zur AB aus der Datenbank (Bankabstimmung)
+    window.__wmAbZahlung = await wmAbZahlungseingang(getVal("auftragsbestaetigung-nummer"));
+    wmAbZahlungHinweis(window.__wmAbZahlung);
   }
 
   const kundeName = isStorno
@@ -6417,14 +6778,38 @@ if (type === "rechnung") {
       ? " (50 % der Floßmiete" + (anzBasis.gutschein > 0 ? " nach Abzug des Gutscheins" : "") + ")"
       : "";
 
+    // 27.12.2026: Was laut Datenbank schon eingegangen ist, steht in der AB
+    const zEin = (window.__wmAbZahlung && !window.__wmAbZahlung.fehler &&
+                  window.__wmAbZahlung.ab === String(getVal("auftragsbestaetigung-nummer") || "").trim()) ? window.__wmAbZahlung : null;
+    const bezahltAb = zEin ? Number(zEin.bezahlt || 0) : 0;
+    const anzOffen = Math.max(0, Math.round((anzBrutto - bezahltAb) * 100) / 100);
+    const restNachZahlung = bezahltAb > 0.005
+      ? Math.max(0, Math.round((leistungGesamt - Math.max(anzBrutto, bezahltAb) - gutscheinGeplant) * 100) / 100)
+      : restbetrag;
+    const zahlText = zEin ? wmZahlungenText(zEin) : "";
+    const eingangZeile = `<p><strong>Bereits eingegangen${zahlText ? ` (${escapeHtml(zahlText)})` : ""}:</strong> ${moneySpan(bezahltAb)}</p>`;
+    let anzKopf;
+    if (bezahltAb <= 0.005) {
+      anzKopf = `<p style="margin-bottom:12px;">Bitte überweisen Sie die Anzahlung innerhalb von 14 Tagen nach Erstellung der Auftragsbestätigung.</p>
+        ${anzFaellig ? `<p><strong>Zahlungsziel (Anzahlung):</strong> ${formatDate(anzFaellig)}</p>` : ""}
+        <p><strong>Anzahlung${anzahlungsZusatz}:</strong> ${moneySpan(anzBrutto)}</p>`;
+    } else if (anzOffen > 0.005) {
+      anzKopf = `<p style="margin-bottom:12px;">Vielen Dank für Ihre Zahlung. Bitte überweisen Sie den noch offenen Teil der Anzahlung${anzFaellig ? ` bis zum ${formatDate(anzFaellig)}` : " innerhalb von 14 Tagen"}.</p>
+        <p><strong>Anzahlung${anzahlungsZusatz}:</strong> ${moneySpan(anzBrutto)}</p>
+        ${eingangZeile}
+        <p><strong>Noch offene Anzahlung:</strong> ${moneySpan(anzOffen)}</p>`;
+    } else {
+      anzKopf = `<p style="margin-bottom:12px;">${restNachZahlung <= 0.005 ? "Der Gesamtbetrag ist bei uns eingegangen. Vielen Dank." : "Ihre Anzahlung ist bei uns eingegangen. Vielen Dank."}</p>
+        <p><strong>Anzahlung${anzahlungsZusatz}:</strong> ${moneySpan(anzBrutto)}</p>
+        ${eingangZeile}`;
+    }
+
     anzahlungInfo = `
       <div class="preview-section zahlungsblock">
         <h3>Zahlung (Anzahlung)</h3>
-        <p style="margin-bottom:12px;">Bitte überweisen Sie die Anzahlung innerhalb von 14 Tagen nach Erstellung der Auftragsbestätigung.</p>
-        ${anzFaellig ? `<p><strong>Zahlungsziel (Anzahlung):</strong> ${formatDate(anzFaellig)}</p>` : ""}
-        <p><strong>Anzahlung${anzahlungsZusatz}:</strong> ${moneySpan(anzBrutto)}</p>
+        ${anzKopf}
         <p><strong>Gesamtbetrag (Leistung):</strong> ${moneySpan(leistungGesamt)}</p>
-        <p style="margin-bottom:12px;"><strong>Restbetrag (nach Anzahlung${gutscheinGeplant > 0 ? " und Gutschein" : ""}):</strong> ${moneySpan(restbetrag)}</p>
+        <p style="margin-bottom:12px;"><strong>Restbetrag (nach Anzahlung${gutscheinGeplant > 0 ? " und Gutschein" : ""}):</strong> ${moneySpan(restNachZahlung)}</p>
         <p>Verwendungszweck: Bitte die Auftragsbestätigungsnummer angeben.</p>
         ${bankBlockHtml()}
       </div>
@@ -6898,6 +7283,8 @@ const WMK_CAL = (function(){
     const toDT=(ms)=>{ const d=new Date(Number(ms)); const pad=n=>String(n).padStart(2,'0'); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
     if(typeof setIfExists==='function'){
       setIfExists('booking-customer', b.customer||'');
+      setIfExists('booking-email', b.customer_email||b.customerEmail||'');
+      setIfExists('booking-phone', b.customerPhone||b.customer_phone||'');
       setIfExists('booking-ref', b.ref||'');
       setIfExists('booking-note', b.note||'');
       setIfExists('booking-start', toDT(b.startMs));
@@ -7262,7 +7649,8 @@ function render(){
     setView, render, prev, next, today,
     modalOpen, modalClose,
     dayModalOpen, dayModalClose,
-    setConfirmed, cancelBooking, deleteBooking, editInBuchungen
+    setConfirmed, cancelBooking, deleteBooking, editInBuchungen,
+    googleAbgleich: async function(){ if(STATE.modalId) await bookingGoogleAbgleich(STATE.modalId); }
   };
 })();
 
@@ -7671,6 +8059,11 @@ function resetCurrentDocumentForm() {
     resetRechnungForm(today);
     return;
   }
+
+  if (isVisible(document.getElementById("buchungen-panel"))) {
+    bookingFormLeeren();
+    return;
+  }
 }
 
 function resetAngebotForm(today) {
@@ -7691,7 +8084,7 @@ function resetAngebotForm(today) {
   setIfExists("angebot-request-id", "");
   setIfExists("angebot-notizen", defaultTextAngebot());
   setIfExists("angebot-document-id", "");
-  setIfExists("booking-edit-id", "");
+  setIfExists("angebot-kunde-telefon", "");
 
 const statusEl = document.getElementById("angebot-booking-status");
 if (statusEl) statusEl.innerHTML = "";
@@ -7795,7 +8188,8 @@ const validUntilEl = document.getElementById('booking-valid-until');
 const editIdEl = document.getElementById('booking-edit-id');
 
 if (customerEl) customerEl.value = b.customer || '';
-if (emailEl) emailEl.value = b.email || '';
+if (emailEl) emailEl.value = b.customer_email || b.customerEmail || '';
+setIfExists('booking-phone', b.customerPhone || b.customer_phone || '');
 if (refEl) refEl.value = b.ref || '';
 if (noteEl) noteEl.value = b.note || '';
 if (startEl) startEl.value = toDT(b.startMs);
@@ -7819,14 +8213,16 @@ function bookingEditInOffer(id) {
     alert('Buchung nicht gefunden');
     return;
   }
-  const hid = document.getElementById('booking-edit-id');
-  if (hid) hid.value = String(b.id || '');
+  // 27.12.2026: setzt NICHT mehr die Buchungsnummer im Tab Buchungen (sonst überschreibt die
+  // nächste „Buchung speichern“ diese Buchung). Das Angebotsformular wird vorher geleert.
+  resetAngebotForm(new Date().toISOString().split('T')[0]);
   const offerBookingId = document.getElementById('angebot-booking-id');
   if (offerBookingId) offerBookingId.value = String(b.id || '');
   const customerName = document.getElementById('angebot-kunde-name');
   if (customerName) customerName.value = b.customer || '';
   const customer_email = document.getElementById('angebot-kunde-email');
-  if (customer_email) customer_email.value = b.email || '';
+  if (customer_email) customer_email.value = b.customer_email || b.customerEmail || '';
+  setIfExists('angebot-kunde-telefon', b.customerPhone || b.customer_phone || '');
   const bookingStart = document.getElementById('angebot-booking-start');
   if (bookingStart) bookingStart.value = toDT(b.startMs);
   const bookingEnd = document.getElementById('angebot-booking-end');
@@ -7836,7 +8232,11 @@ function bookingEditInOffer(id) {
 
   const msgEl = document.getElementById('angebot-booking-status');
   if (msgEl) {
-    msgEl.innerHTML = '<span class="status-ok">Reservierung geladen: <span class="mono">' + escapeHtml(String(b.id)) + '</span></span>';
+    const vorhandenesDok = /^(A|AB|RE)-/i.test(String(b.ref || '').trim())
+      ? '<br><span class="status-bad">Zu dieser Buchung gibt es schon ' + escapeHtml(String(b.ref).trim()) +
+        '. Für Änderungen daran das Dokument laden; hier entsteht ein neues Angebot.</span>'
+      : '';
+    msgEl.innerHTML = '<span class="status-ok">Reservierung geladen: <span class="mono">' + escapeHtml(String(b.id)) + '</span></span>' + vorhandenesDok;
   }
   switchTab('angebot-panel');
 }
@@ -7963,6 +8363,27 @@ if (data && data.success) {
         data.referenzAuftragsbestaetigung = root.ab_number || enteredAb || null;
         data.referenzAngebot = root.offer_number || data.referenzAngebot || null;
         context = { ...context, bookingId, agreedDepositAmount: 0, actualDepositPaid: 0, preservedDepositPaid: 0, preservedFinalPaid: 0 };
+      }
+
+      // 27.12.2026: In Zahlungen und Finanzakte steht als bezahlte Anzahlung genau das, was die Rechnung abzieht.
+      // Beim ersten Speichern wird mit der Bankabstimmung verglichen und bei einer Abweichung nachgefragt.
+      if (!followupMode && String(data.referenzAuftragsbestaetigung || '').trim()) {
+        const abRef = String(data.referenzAuftragsbestaetigung).trim();
+        const aufRechnung = String(data?.anzahlung?.inTabelle || 'ja') === 'nein' ? 0 : roundMoney(Number(data?.anzahlung?.betragBrutto || 0));
+        if (!existing) {
+          const e = v => Number(v || 0).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' });
+          const z = await wmAbZahlungseingang(abRef);
+          if (z && z.fehler) {
+            if (!confirm(`Der Zahlungseingang zu ${abRef} konnte nicht geladen werden.\nDie Rechnung zieht als Anzahlung ${e(aufRechnung)} ab.\n\nOK = so speichern\nAbbrechen = nicht speichern`)) {
+              return alert('Rechnung wurde nicht gespeichert.');
+            }
+          } else if (z && Math.abs(z.bezahlt - aufRechnung) > 0.005) {
+            if (!confirm(`Die Rechnung zieht als Anzahlung ${e(aufRechnung)} ab.\nLaut ${z.quelle === 'bank' ? 'Bankabstimmung' : 'Zahlungsübersicht'} sind zu ${abRef} aber ${e(z.bezahlt)} eingegangen.\n\nOK = trotzdem so speichern (z. B. bei Barzahlung)\nAbbrechen = nicht speichern und die Anzahlung prüfen`)) {
+              return alert('Rechnung wurde nicht gespeichert. Bitte die Anzahlung prüfen.');
+            }
+          }
+        }
+        context = { ...context, actualDepositPaid: aufRechnung };
       }
 
       const documentResult = await saveDocumentToSupabase({
