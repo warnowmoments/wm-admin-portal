@@ -2293,8 +2293,8 @@ async function ensureReservationForIncomingRequest(row) {
   const startRaw = row.start_time || null;
   const endRaw = row.end_time || null;
 
-  const startMs = startRaw ? new Date(startRaw).getTime() : NaN;
-  const endMs = endRaw ? new Date(endRaw).getTime() : NaN;
+  const startMs = requestWallClockMs(startRaw);
+  const endMs = requestWallClockMs(endRaw);
 
   if (!isFinite(startMs) || !isFinite(endMs) || endMs <= startMs) {
     return { created: false, skipped: true, reason: "missing-time-range" };
@@ -2434,8 +2434,8 @@ function requestStatusBadge(status, deletedAt) {
 function requestFmtDateTime(startTime, date) {
   try {
     if (startTime) {
-      const d = new Date(startTime);
-      if (!isNaN(d.getTime())) return d.toLocaleString('de-DE');
+      const ms = requestWallClockMs(startTime);
+      if (isFinite(ms)) return new Date(ms).toLocaleString('de-DE');
     }
   } catch (e) {}
   return String(date || '—');
@@ -2568,9 +2568,9 @@ async function requestEditAction(id) {
     if (angebotEmailEl) angebotEmailEl.value = data.customer_email || '';
     setIfExists('angebot-kunde-nr', '');
         if (angebotLeistungEl && data.start_time) {
-      const d = new Date(data.start_time);
-      if (!isNaN(d.getTime())) {
-        angebotLeistungEl.value = d.toISOString().slice(0, 10);
+      const ms = requestWallClockMs(data.start_time);
+      if (isFinite(ms)) {
+        angebotLeistungEl.value = toDT(ms).slice(0, 10);
       }
     }
     const angebotRequestIdEl = document.getElementById('angebot-request-id');
@@ -2602,13 +2602,13 @@ async function requestEditAction(id) {
     }
 
     if (angebotStartEl && data.start_time) {
-      const d = new Date(data.start_time);
-      if (!isNaN(d.getTime())) angebotStartEl.value = d.toISOString().slice(0, 16);
+      const ms = requestWallClockMs(data.start_time);
+      if (isFinite(ms)) angebotStartEl.value = toDT(ms);
     }
 
     if (angebotEndEl && data.end_time) {
-      const d = new Date(data.end_time);
-      if (!isNaN(d.getTime())) angebotEndEl.value = d.toISOString().slice(0, 16);
+      const ms = requestWallClockMs(data.end_time);
+      if (isFinite(ms)) angebotEndEl.value = toDT(ms);
     }
 
     const angebotTab = Array.from(document.querySelectorAll('.tab')).find(t =>
@@ -2642,6 +2642,21 @@ async function requestEditAction(id) {
  /* =========================
  *  DATE HELPERS
  *  ========================= */
+// Website-Anfragen (Tabelle wm_booking_requests): Der Worker speichert die
+// Wunschzeit als Ortszeit mit dem Zusatz +00:00, z. B. 12:00 Uhr als
+// "2027-06-20T12:00:00+00:00". Diese Funktion liest die Uhrzeit deshalb als
+// deutsche Ortszeit (geändert am 27.12.2026). Schickt der Worker später eine
+// echte Zeitzone mit, muss sie wieder new Date(raw).getTime() zurückgeben.
+function requestWallClockMs(raw) {
+  if (!raw) return NaN;
+  const d = new Date(raw);
+  if (isNaN(d.getTime())) return NaN;
+  return new Date(
+    d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(),
+    d.getUTCHours(), d.getUTCMinutes(), 0, 0
+  ).getTime();
+}
+
 function dtLocalToDate(value) {
   if (!value) return null;
   const parts = String(value).split("T");
@@ -7621,10 +7636,14 @@ async function initAuth() {
   }
 }
 
+// Zeitpunkt als Ortszeit für ein Feld vom Typ datetime-local
+// (vorher Weltzeit: Beim Bearbeiten stand die Buchung 1–2 Stunden zu früh im Formular).
 function toDT(ms) {
   if (!ms) return '';
-  const d = new Date(ms);
-  return d.toISOString().slice(0,16);
+  const d = new Date(Number(ms));
+  if (isNaN(d.getTime())) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function resetCurrentDocumentForm() {
